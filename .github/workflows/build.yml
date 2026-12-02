@@ -113,6 +113,10 @@ jobs:
               private val busy = AtomicBoolean(false)
               private var bufs: Array<Bitmap>? = null
               private var bufIdx = 0
+              private var upright: Bitmap? = null
+              private val rotM = Matrix()
+              private val rotCanvas = Canvas()
+              @Volatile private var sentAt = 0L
 
               private val permission =
                   registerForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -129,8 +133,8 @@ jobs:
                       setBackgroundColor(Color.WHITE)
                   }
                   val root = FrameLayout(this)
-                  root.addView(web, FrameLayout.LayoutParams(1100, 800))
-                  stereo = StereoView(this, web, 1100, 800)
+                  root.addView(web, FrameLayout.LayoutParams(WEB_W, WEB_H))
+                  stereo = StereoView(this, web, WEB_W, WEB_H)
                   root.addView(
                       stereo,
                       FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -149,7 +153,10 @@ jobs:
                       .setRunningMode(RunningMode.LIVE_STREAM)
                       .setNumHands(2)
                       .setResultListener { res, _ ->
-                          stereo.setHands(res.landmarks().map { h -> h.map { it.x() to it.y() } })
+                          stereo.setHands(
+                              res.landmarks().map { h -> h.map { it.x() to it.y() } },
+                              SystemClock.uptimeMillis() - sentAt
+                          )
                           busy.set(false)
                       }
                       .setErrorListener { Log.e("HandVR", "landmarker error", it); busy.set(false) }
@@ -195,9 +202,21 @@ jobs:
                           // Распознаём руки только когда предыдущий кадр уже обработан — нет очереди и задержки
                           if (busy.compareAndSet(false, true)) {
                               try {
-                                  val m = Matrix().apply { postRotate(rot.toFloat()) }
-                                  val upright = Bitmap.createBitmap(bmp, 0, 0, w, h, m, true)
-                                  landmarker?.detectAsync(BitmapImageBuilder(upright).build(), SystemClock.uptimeMillis())
+                                  // Поворачиваем кадр в заранее созданный битмап — без лишнего мусора для памяти
+                                  val src: Bitmap = if (rot == 0) bmp else {
+                                      val uw = if (rot % 180 == 0) w else h
+                                      val uh = if (rot % 180 == 0) h else w
+                                      val u = upright?.takeIf { it.width == uw && it.height == uh }
+                                          ?: Bitmap.createBitmap(uw, uh, Bitmap.Config.ARGB_8888).also { upright = it }
+                                      rotM.setRotate(rot.toFloat(), w / 2f, h / 2f)
+                                      rotM.postTranslate((uw - w) / 2f, (uh - h) / 2f)
+                                      rotCanvas.setBitmap(u)
+                                      rotCanvas.drawBitmap(bmp, rotM, null)
+                                      u
+                                  }
+                                  val now = SystemClock.uptimeMillis()
+                                  sentAt = now
+                                  landmarker?.detectAsync(BitmapImageBuilder(src).build(), now)
                               } catch (e: Exception) {
                                   Log.e("HandVR", "detect failed", e)
                                   busy.set(false)
@@ -208,6 +227,11 @@ jobs:
                       provider.unbindAll()
                       provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
                   }, ContextCompat.getMainExecutor(this))
+              }
+
+              companion object {
+                  const val WEB_W = 960
+                  const val WEB_H = 700
               }
 
               override fun onDestroy() {
@@ -271,6 +295,16 @@ jobs:
               private val webCanvas = Canvas(webBmp)
               private var lastWeb = 0L
               private val webRect = RectF()
+              private var webDelay = 150L
+              private var webMs = 0L
+
+              // Диагностика: показывается внизу экрана
+              private var camCount = 0
+              private var uiCount = 0
+              private var camFps = 0
+              private var uiFps = 0
+              private var statT = 0L
+              @Volatile private var detMs = 0L
 
               private val bones = listOf(
                   0 to 1, 1 to 2, 2 to 3, 3 to 4, 0 to 5, 5 to 6, 6 to 7, 7 to 8,
@@ -287,8 +321,11 @@ jobs:
               private val cursorP = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 6f }
               private val dst = RectF()
 
-              fun setFrame(b: Bitmap, rot: Int) { frameRot = rot; frame = b }
-              fun setHands(h: List<List<Pair<Float, Float>>>) { hands = h }
+              fun setFrame(b: Bitmap, rot: Int) {
+                  frameRot = rot; frame = b; camCount++
+                  postInvalidateOnAnimation() // перерисовываем только когда пришёл новый кадр
+              }
+              fun setHands(h: List<List<Pair<Float, Float>>>, ms: Long) { hands = h; detMs = ms }
 
               private fun d(a: Pair<Float, Float>, b: Pair<Float, Float>) = hypot(a.first - b.first, a.second - b.second)
 
@@ -414,13 +451,21 @@ jobs:
                   c.drawColor(Color.BLACK)
                   val f = frame
                   val g = geo()
-                  if (f == null || g == null) { postInvalidateOnAnimation(); return }
+                  if (f == null || g == null) return
                   val now = SystemClock.uptimeMillis()
+                  uiCount++
+                  if (now - statT >= 1000) {
+                      camFps = camCount; uiFps = uiCount; camCount = 0; uiCount = 0; statT = now
+                  }
                   update(g, now)
-                  if (mode == Mode.BROWSER && now - lastWeb > 100) {
-                      lastWeb = now
+                  // Страница браузера рисуется редко и адаптивно: чем она тяжелее, тем реже обновляем
+                  if (mode == Mode.BROWSER && now - lastWeb > webDelay) {
                       webBmp.eraseColor(Color.WHITE)
                       web.draw(webCanvas)
+                      val end = SystemClock.uptimeMillis()
+                      webMs = end - now
+                      lastWeb = end
+                      webDelay = max(120L, webMs * 3)
                   }
                   for (eye in 0..1) {
                       c.save()
@@ -430,7 +475,6 @@ jobs:
                       drawScene(c, f, g, now)
                       c.restore()
                   }
-                  postInvalidateOnAnimation()
               }
 
               private fun drawScene(c: Canvas, f: Bitmap, g: FloatArray, now: Long) {
@@ -491,6 +535,8 @@ jobs:
                       for ((a, b) in bones) c.drawLine(pts[a].x, pts[a].y, pts[b].x, pts[b].y, boneP)
                       for (p in pts) c.drawCircle(p.x, p.y, 6f, jointP)
                   }
+                  textP.textSize = h * 0.03f
+                  c.drawText("кам $camFps | руки ${detMs}мс | экран $uiFps | веб ${webMs}мс", hw / 2f, 0.985f * h, textP)
                   pointer?.let {
                       cursorP.color = if (pinching) Color.GREEN else Color.WHITE
                       c.drawCircle(it.x, it.y, if (pinching) 14f else 24f, cursorP)
