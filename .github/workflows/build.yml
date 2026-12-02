@@ -11,6 +11,7 @@ jobs:
         run: |
           set -e
           mkdir -p app/src/main/java/com/example/handvr app/src/main/assets
+          rm -f app/src/main/java/com/example/handvr/StereoView.kt
           cat > settings.gradle.kts <<'EOF_FILE'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
@@ -39,8 +40,8 @@ jobs:
                   applicationId = "com.example.handvr"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "1.1"
+                  versionCode = 3
+                  versionName = "1.2"
               }
               compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
               kotlinOptions { jvmTarget = "17" }
@@ -63,7 +64,7 @@ jobs:
               <uses-feature android:name="android.hardware.camera" android:required="true" />
               <application android:label="HandVR" android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
                   <activity android:name=".MainActivity" android:exported="true"
-                      android:screenOrientation="landscape"
+                      android:screenOrientation="sensorLandscape"
                       android:configChanges="orientation|screenSize|keyboardHidden">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
@@ -82,9 +83,12 @@ jobs:
           import android.graphics.Canvas
           import android.graphics.Color
           import android.graphics.Matrix
+          import android.hardware.camera2.CaptureRequest
+          import android.hardware.display.DisplayManager
           import android.os.Bundle
           import android.os.SystemClock
           import android.util.Log
+          import android.util.Range
           import android.util.Size
           import android.view.View
           import android.view.ViewGroup
@@ -94,33 +98,40 @@ jobs:
           import android.widget.FrameLayout
           import androidx.activity.ComponentActivity
           import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.camera.camera2.interop.Camera2Interop
           import androidx.camera.core.CameraSelector
           import androidx.camera.core.ImageAnalysis
+          import androidx.camera.core.ImageProxy
+          import androidx.camera.core.Preview
           import androidx.camera.lifecycle.ProcessCameraProvider
           import androidx.core.content.ContextCompat
           import com.google.mediapipe.framework.image.BitmapImageBuilder
           import com.google.mediapipe.tasks.core.BaseOptions
+          import com.google.mediapipe.tasks.core.Delegate
           import com.google.mediapipe.tasks.vision.core.RunningMode
           import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
           import java.util.concurrent.Executors
           import java.util.concurrent.atomic.AtomicBoolean
 
           class MainActivity : ComponentActivity() {
-              private lateinit var stereo: StereoView
+              private lateinit var scene: Scene
+              private lateinit var vr: VrView
               private lateinit var web: WebView
               private var landmarker: HandLandmarker? = null
+              private var lmFailed = false
               private val executor = Executors.newSingleThreadExecutor()
               private val busy = AtomicBoolean(false)
-              private var bufs: Array<Bitmap>? = null
-              private var bufIdx = 0
+              private var bmp: Bitmap? = null
               private var upright: Bitmap? = null
               private val rotM = Matrix()
               private val rotCanvas = Canvas()
               @Volatile private var sentAt = 0L
+              private var preview: Preview? = null
+              private var analysis: ImageAnalysis? = null
 
               private val permission =
                   registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-                      if (it) start() else finish()
+                      if (it) startCamera() else finish()
                   }
 
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -132,100 +143,146 @@ jobs:
                       webViewClient = WebViewClient()
                       setBackgroundColor(Color.WHITE)
                   }
+                  scene = Scene(this, web, WEB_W, WEB_H)
+                  vr = VrView(this, scene)
                   val root = FrameLayout(this)
-                  root.addView(web, FrameLayout.LayoutParams(WEB_W, WEB_H))
-                  stereo = StereoView(this, web, WEB_W, WEB_H)
+                  root.addView(web, FrameLayout.LayoutParams(WEB_W, WEB_H)) // WebView должен быть на экране, чтобы рисоваться
                   root.addView(
-                      stereo,
+                      vr,
                       FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
                   )
                   setContentView(root)
                   @Suppress("DEPRECATION")
-                  stereo.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
+                  vr.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
                       View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                  if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) start()
+
+                  // Если телефон перевернули на 180° — говорим камере новый поворот
+                  val dm = getSystemService(DISPLAY_SERVICE) as DisplayManager
+                  dm.registerDisplayListener(object : DisplayManager.DisplayListener {
+                      override fun onDisplayAdded(displayId: Int) {}
+                      override fun onDisplayRemoved(displayId: Int) {}
+                      override fun onDisplayChanged(displayId: Int) {
+                          @Suppress("DEPRECATION")
+                          val r = windowManager.defaultDisplay.rotation
+                          preview?.targetRotation = r
+                          analysis?.targetRotation = r
+                      }
+                  }, null)
+
+                  if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()
                   else permission.launch(Manifest.permission.CAMERA)
               }
 
-              private fun start() {
-                  val options = HandLandmarker.HandLandmarkerOptions.builder()
-                      .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build())
-                      .setRunningMode(RunningMode.LIVE_STREAM)
-                      .setNumHands(2)
-                      .setResultListener { res, _ ->
-                          stereo.setHands(
-                              res.landmarks().map { h -> h.map { it.x() to it.y() } },
-                              SystemClock.uptimeMillis() - sentAt
-                          )
-                          busy.set(false)
-                      }
-                      .setErrorListener { Log.e("HandVR", "landmarker error", it); busy.set(false) }
-                      .build()
-                  landmarker = HandLandmarker.createFromOptions(this, options)
+              override fun onResume() {
+                  super.onResume()
+                  vr.onResume()
+                  vr.startLoop()
+              }
 
+              override fun onPause() {
+                  vr.stopLoop()
+                  vr.onPause()
+                  super.onPause()
+              }
+
+              /** Создаётся в фоновом потоке. Если включён GPU и он не завёлся — падаем обратно на CPU. */
+              private fun createLandmarker(): HandLandmarker? {
+                  val order = if (scene.gpuEnabled()) listOf(true, false) else listOf(false)
+                  for (gpu in order) {
+                      try {
+                          val base = BaseOptions.builder().setModelAssetPath("hand_landmarker.task")
+                          if (gpu) base.setDelegate(Delegate.GPU)
+                          val options = HandLandmarker.HandLandmarkerOptions.builder()
+                              .setBaseOptions(base.build())
+                              .setRunningMode(RunningMode.LIVE_STREAM)
+                              .setNumHands(2)
+                              .setResultListener { res, _ ->
+                                  scene.setHands(
+                                      res.landmarks().map { h -> h.map { it.x() to it.y() } },
+                                      SystemClock.uptimeMillis() - sentAt
+                                  )
+                                  busy.set(false)
+                              }
+                              .setErrorListener { Log.e("HandVR", "landmarker error", it); busy.set(false) }
+                              .build()
+                          return HandLandmarker.createFromOptions(this, options)
+                      } catch (e: Exception) {
+                          Log.e("HandVR", "landmarker create failed (gpu=$gpu)", e)
+                      }
+                  }
+                  return null
+              }
+
+              private fun analyze(proxy: ImageProxy) {
+                  val w = proxy.width
+                  val h = proxy.height
+                  val rot = proxy.imageInfo.rotationDegrees
+                  vr.camRot = rot
+                  if (lmFailed) return
+                  // Если распознавание ещё занято прошлым кадром — этот кадр даже не копируем
+                  if (!busy.compareAndSet(false, true)) return
+                  var sent = false
+                  try {
+                      val lm = landmarker ?: createLandmarker().also { landmarker = it; if (it == null) lmFailed = true } ?: return
+                      val b = bmp?.takeIf { it.width == w && it.height == h }
+                          ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bmp = it }
+                      val plane = proxy.planes[0]
+                      val buf = plane.buffer
+                      buf.rewind()
+                      if (plane.rowStride == w * 4) {
+                          b.copyPixelsFromBuffer(buf)
+                      } else {
+                          val tmp = Bitmap.createBitmap(plane.rowStride / 4, h, Bitmap.Config.ARGB_8888)
+                          tmp.copyPixelsFromBuffer(buf)
+                          Canvas(b).drawBitmap(tmp, 0f, 0f, null)
+                          tmp.recycle()
+                      }
+                      val src: Bitmap = if (rot == 0) b else {
+                          val uw = if (rot % 180 == 0) w else h
+                          val uh = if (rot % 180 == 0) h else w
+                          val u = upright?.takeIf { it.width == uw && it.height == uh }
+                              ?: Bitmap.createBitmap(uw, uh, Bitmap.Config.ARGB_8888).also { upright = it }
+                          rotM.setRotate(rot.toFloat(), w / 2f, h / 2f)
+                          rotM.postTranslate((uw - w) / 2f, (uh - h) / 2f)
+                          rotCanvas.setBitmap(u)
+                          rotCanvas.drawBitmap(b, rotM, null)
+                          u
+                      }
+                      val now = SystemClock.uptimeMillis()
+                      sentAt = now
+                      lm.detectAsync(BitmapImageBuilder(src).build(), now)
+                      sent = true
+                  } catch (e: Exception) {
+                      Log.e("HandVR", "detect failed", e)
+                  } finally {
+                      if (!sent) busy.set(false)
+                  }
+              }
+
+              private fun startCamera() {
                   val providerFuture = ProcessCameraProvider.getInstance(this)
                   providerFuture.addListener({
-                      val analysis = ImageAnalysis.Builder()
-                          .setTargetResolution(Size(640, 480))
+                      // Картинка для глаз: идёт напрямую на видеокарту, 30 кадров/с
+                      val pb = Preview.Builder().setTargetResolution(Size(1280, 960))
+                      Camera2Interop.Extender(pb)
+                          .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(30, 30))
+                      val pv = pb.build()
+                      pv.setSurfaceProvider(ContextCompat.getMainExecutor(this)) { req -> vr.onSurfaceRequest(req) }
+
+                      // Маленькая картинка только для поиска рук
+                      val an = ImageAnalysis.Builder()
+                          .setTargetResolution(Size(320, 240))
                           .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                           .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                           .build()
-                      analysis.setAnalyzer(executor) { proxy ->
-                          val w = proxy.width
-                          val h = proxy.height
-                          val rot = proxy.imageInfo.rotationDegrees
-                          var bs = bufs
-                          if (bs == null || bs[0].width != w || bs[0].height != h) {
-                              bs = arrayOf(
-                                  Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888),
-                                  Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                              )
-                              bufs = bs
-                          }
-                          bufIdx = 1 - bufIdx
-                          val bmp = bs[bufIdx]
-                          proxy.use { p ->
-                              val plane = p.planes[0]
-                              val buf = plane.buffer
-                              buf.rewind()
-                              if (plane.rowStride == w * 4) {
-                                  bmp.copyPixelsFromBuffer(buf)
-                              } else {
-                                  // если строки кадра с отступами — копируем через временный битмап
-                                  val tmp = Bitmap.createBitmap(plane.rowStride / 4, h, Bitmap.Config.ARGB_8888)
-                                  tmp.copyPixelsFromBuffer(buf)
-                                  Canvas(bmp).drawBitmap(tmp, 0f, 0f, null)
-                                  tmp.recycle()
-                              }
-                          }
-                          stereo.setFrame(bmp, rot)
-                          // Распознаём руки только когда предыдущий кадр уже обработан — нет очереди и задержки
-                          if (busy.compareAndSet(false, true)) {
-                              try {
-                                  // Поворачиваем кадр в заранее созданный битмап — без лишнего мусора для памяти
-                                  val src: Bitmap = if (rot == 0) bmp else {
-                                      val uw = if (rot % 180 == 0) w else h
-                                      val uh = if (rot % 180 == 0) h else w
-                                      val u = upright?.takeIf { it.width == uw && it.height == uh }
-                                          ?: Bitmap.createBitmap(uw, uh, Bitmap.Config.ARGB_8888).also { upright = it }
-                                      rotM.setRotate(rot.toFloat(), w / 2f, h / 2f)
-                                      rotM.postTranslate((uw - w) / 2f, (uh - h) / 2f)
-                                      rotCanvas.setBitmap(u)
-                                      rotCanvas.drawBitmap(bmp, rotM, null)
-                                      u
-                                  }
-                                  val now = SystemClock.uptimeMillis()
-                                  sentAt = now
-                                  landmarker?.detectAsync(BitmapImageBuilder(src).build(), now)
-                              } catch (e: Exception) {
-                                  Log.e("HandVR", "detect failed", e)
-                                  busy.set(false)
-                              }
-                          }
+                      an.setAnalyzer(executor) { proxy ->
+                          try { analyze(proxy) } finally { proxy.close() }
                       }
+                      preview = pv
+                      analysis = an
                       val provider = providerFuture.get()
                       provider.unbindAll()
-                      provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
+                      provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, pv, an)
                   }, ContextCompat.getMainExecutor(this))
               }
 
@@ -236,12 +293,12 @@ jobs:
 
               override fun onDestroy() {
                   super.onDestroy()
-                  landmarker?.close()
                   executor.shutdown()
+                  try { landmarker?.close() } catch (e: Exception) { Log.e("HandVR", "close failed", e) }
               }
           }
           EOF_FILE
-          cat > app/src/main/java/com/example/handvr/StereoView.kt <<'EOF_FILE'
+          cat > app/src/main/java/com/example/handvr/Scene.kt <<'EOF_FILE'
           package com.example.handvr
 
           import android.content.Context
@@ -249,33 +306,51 @@ jobs:
           import android.graphics.Canvas
           import android.graphics.Color
           import android.graphics.Paint
+          import android.graphics.Path
           import android.graphics.PointF
+          import android.graphics.PorterDuff
+          import android.graphics.PorterDuffXfermode
           import android.graphics.RectF
           import android.os.SystemClock
           import android.view.MotionEvent
-          import android.view.View
           import android.webkit.WebView
           import kotlin.math.hypot
           import kotlin.math.max
           import kotlin.random.Random
 
-          /** Стерео-экран: камера в оба глаза + руки + меню / бокс / браузер. */
-          class StereoView(
+          /** Всё, что рисуется поверх камеры: меню, перчатки, игра, браузер. Рисуется один раз, шейдер делает из этого два глаза. */
+          class Scene(
               context: Context,
               private val web: WebView,
               private val webW: Int,
               private val webH: Int
-          ) : View(context) {
+          ) {
               private enum class Mode { MENU, GAME, BROWSER }
               private class Btn(val r: RectF, val label: String, val onClick: () -> Unit)
               private class Target(val x: Float, val y: Float, val born: Long)
 
-              @Volatile private var frame: Bitmap? = null
-              @Volatile private var frameRot = 0
+              private val prefs = context.getSharedPreferences("handvr", Context.MODE_PRIVATE)
+
+              // Настройки (сохраняются)
+              @Volatile var ipd = prefs.getFloat("ipd", 0f)        // сдвиг картинки по глазам, пиксели
+              @Volatile var k1 = prefs.getFloat("k1", 0.20f)       // сила бочкообразного искажения
+              @Volatile var zoom = prefs.getFloat("zoom", 1.0f)    // масштаб картинки
+              private var useGpu = prefs.getBoolean("gpu", false)
+              private var gpuChanged = false
+
+              // Счётчики для строки диагностики
+              @Volatile var camCount = 0
+              @Volatile var glCount = 0
+              private var uiCount = 0
+              private var camFps = 0
+              private var glFps = 0
+              private var uiFps = 0
+              private var statT = 0L
+              @Volatile private var detMs = 0L
+
               @Volatile private var hands: List<List<Pair<Float, Float>>> = emptyList()
 
               private var mode = Mode.MENU
-              private var shift = 0f
               private var btns = listOf<Btn>()
               private var hover = -1
               private var pointer: PointF? = null
@@ -294,53 +369,49 @@ jobs:
               private val webBmp = Bitmap.createBitmap(webW, webH, Bitmap.Config.ARGB_8888)
               private val webCanvas = Canvas(webBmp)
               private var lastWeb = 0L
-              private val webRect = RectF()
               private var webDelay = 150L
               private var webMs = 0L
-
-              // Диагностика: показывается внизу экрана
-              private var camCount = 0
-              private var uiCount = 0
-              private var camFps = 0
-              private var uiFps = 0
-              private var statT = 0L
-              @Volatile private var detMs = 0L
+              private val webRect = RectF()
 
               private val bones = listOf(
                   0 to 1, 1 to 2, 2 to 3, 3 to 4, 0 to 5, 5 to 6, 6 to 7, 7 to 8,
                   5 to 9, 9 to 10, 10 to 11, 11 to 12, 9 to 13, 13 to 14, 14 to 15, 15 to 16,
                   13 to 17, 17 to 18, 18 to 19, 19 to 20, 0 to 17
               )
-              private val boneP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; strokeWidth = 4f }
-              private val jointP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(80, 160, 255) }
+              private val palmIdx = intArrayOf(0, 1, 5, 9, 13, 17)
+
               private val btnP = Paint(Paint.ANTI_ALIAS_FLAG)
-              private val panelP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(210, 20, 22, 30) }
+              private val panelP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(215, 20, 22, 34) }
               private val redP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(210, 30, 40) }
               private val rimP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(120, 10, 20) }
               private val textP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textAlign = Paint.Align.CENTER }
               private val cursorP = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 6f }
-              private val dst = RectF()
 
-              fun setFrame(b: Bitmap, rot: Int) {
-                  frameRot = rot; frame = b; camCount++
-                  postInvalidateOnAnimation() // перерисовываем только когда пришёл новый кадр
+              // Перчатки: светящийся контур, внутри видна настоящая рука
+              private val glowFillP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.argb(245, 150, 175, 255); style = Paint.Style.FILL_AND_STROKE; strokeJoin = Paint.Join.ROUND
               }
+              private val glowLineP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.argb(245, 150, 175, 255); style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND
+              }
+              private val holeFillP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.FILL; xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+              }
+              private val holeLineP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+              }
+              private val tintFillP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(30, 255, 255, 255); style = Paint.Style.FILL }
+              private val tintLineP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.argb(30, 255, 255, 255); style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND
+              }
+              private val palmPath = Path()
+
               fun setHands(h: List<List<Pair<Float, Float>>>, ms: Long) { hands = h; detMs = ms }
 
               private fun d(a: Pair<Float, Float>, b: Pair<Float, Float>) = hypot(a.first - b.first, a.second - b.second)
 
-              /** g = [ширина глаза, высота, ширина кадра, высота кадра, смещение x, смещение y] */
-              private fun geo(): FloatArray? {
-                  val f = frame ?: return null
-                  val rot = frameRot
-                  val uw = if (rot % 180 == 0) f.width else f.height
-                  val uh = if (rot % 180 == 0) f.height else f.width
-                  val hw = width / 2f
-                  val h = height.toFloat()
-                  val s = max(hw / uw, h / uh)
-                  val dw = uw * s
-                  val dh = uh * s
-                  return floatArrayOf(hw, h, dw, dh, (hw - dw) / 2f, (h - dh) / 2f)
+              private fun save() {
+                  prefs.edit().putFloat("ipd", ipd).putFloat("k1", k1).putFloat("zoom", zoom).putBoolean("gpu", useGpu).apply()
               }
 
               private fun startGame() {
@@ -373,13 +444,19 @@ jobs:
                   }
                   when (mode) {
                       Mode.MENU -> {
-                          b(0.20f, 0.30f, 0.80f, 0.46f, "Бокс") { startGame() }
-                          b(0.20f, 0.50f, 0.80f, 0.66f, "Браузер") {
+                          b(0.20f, 0.27f, 0.80f, 0.35f, "Бокс") { startGame() }
+                          b(0.20f, 0.37f, 0.80f, 0.45f, "Браузер") {
                               mode = Mode.BROWSER
                               if (web.url == null) web.loadUrl("https://www.google.com")
                           }
-                          b(0.20f, 0.72f, 0.40f, 0.86f, "Ближе") { shift = (shift - 8f).coerceAtLeast(-80f) }
-                          b(0.60f, 0.72f, 0.80f, 0.86f, "Дальше") { shift = (shift + 8f).coerceAtMost(80f) }
+                          b(0.20f, 0.48f, 0.49f, 0.56f, "Глаза −") { ipd = (ipd - 8f).coerceAtLeast(-150f); save() }
+                          b(0.51f, 0.48f, 0.80f, 0.56f, "Глаза +") { ipd = (ipd + 8f).coerceAtMost(150f); save() }
+                          b(0.20f, 0.58f, 0.49f, 0.66f, "Линза −") { k1 = (k1 - 0.03f).coerceAtLeast(0f); save() }
+                          b(0.51f, 0.58f, 0.80f, 0.66f, "Линза +") { k1 = (k1 + 0.03f).coerceAtMost(0.6f); save() }
+                          b(0.20f, 0.68f, 0.49f, 0.76f, "Зум −") { zoom = (zoom - 0.05f).coerceAtLeast(0.7f); save() }
+                          b(0.51f, 0.68f, 0.80f, 0.76f, "Зум +") { zoom = (zoom + 0.05f).coerceAtMost(1.5f); save() }
+                          val gl = "Руки: " + (if (useGpu) "GPU" else "CPU") + (if (gpuChanged) " — перезапусти" else "")
+                          b(0.20f, 0.78f, 0.80f, 0.86f, gl) { useGpu = !useGpu; gpuChanged = true; save() }
                       }
                       Mode.GAME -> {
                           b(0.04f, 0.04f, 0.30f, 0.16f, "Меню") { mode = Mode.MENU }
@@ -447,15 +524,12 @@ jobs:
                   } else if (gameOver) targets.clear()
               }
 
-              override fun onDraw(c: Canvas) {
-                  c.drawColor(Color.BLACK)
-                  val f = frame
-                  val g = geo()
-                  if (f == null || g == null) return
-                  val now = SystemClock.uptimeMillis()
+              /** Вызывается ~60 раз в секунду: c — прозрачный холст на один глаз, g — геометрия камеры. */
+              fun frame(c: Canvas, g: FloatArray, now: Long) {
                   uiCount++
                   if (now - statT >= 1000) {
-                      camFps = camCount; uiFps = uiCount; camCount = 0; uiCount = 0; statT = now
+                      camFps = camCount; glFps = glCount; uiFps = uiCount
+                      camCount = 0; glCount = 0; uiCount = 0; statT = now
                   }
                   update(g, now)
                   // Страница браузера рисуется редко и адаптивно: чем она тяжелее, тем реже обновляем
@@ -467,37 +541,23 @@ jobs:
                       lastWeb = end
                       webDelay = max(120L, webMs * 3)
                   }
-                  for (eye in 0..1) {
-                      c.save()
-                      c.translate(eye * g[0], 0f)
-                      c.clipRect(0f, 0f, g[0], g[1])
-                      c.translate(if (eye == 0) shift else -shift, 0f)
-                      drawScene(c, f, g, now)
-                      c.restore()
-                  }
+                  drawScene(c, g, now)
               }
 
-              private fun drawScene(c: Canvas, f: Bitmap, g: FloatArray, now: Long) {
+              private fun drawScene(c: Canvas, g: FloatArray, now: Long) {
                   val hw = g[0]
                   val h = g[1]
-                  // камера (с учётом поворота кадра)
-                  val rot = frameRot
-                  c.save()
-                  c.translate(g[4] + g[2] / 2f, g[5] + g[3] / 2f)
-                  c.rotate(rot.toFloat())
-                  val rw = if (rot % 180 == 0) g[2] else g[3]
-                  val rh = if (rot % 180 == 0) g[3] else g[2]
-                  dst.set(-rw / 2f, -rh / 2f, rw / 2f, rh / 2f)
-                  c.drawBitmap(f, null, dst, null)
-                  c.restore()
 
                   when (mode) {
                       Mode.MENU -> {
-                          c.drawRoundRect(RectF(0.15f * hw, 0.20f * h, 0.85f * hw, 0.90f * h), 32f, 32f, panelP)
-                          textP.textSize = h * 0.07f
-                          c.drawText("HandVR", hw / 2f, 0.27f * h, textP)
-                          textP.textSize = h * 0.045f
-                          c.drawText("Глаза: ${shift.toInt()}", hw / 2f, 0.80f * h, textP)
+                          c.drawRoundRect(RectF(0.15f * hw, 0.18f * h, 0.85f * hw, 0.94f * h), 32f, 32f, panelP)
+                          textP.textSize = h * 0.055f
+                          c.drawText("HandVR", hw / 2f, 0.245f * h, textP)
+                          textP.textSize = h * 0.032f
+                          c.drawText(
+                              "Глаза ${ipd.toInt()}   Линза ${"%.2f".format(k1)}   Зум ${"%.2f".format(zoom)}",
+                              hw / 2f, 0.91f * h, textP
+                          )
                       }
                       Mode.BROWSER -> {
                           c.drawBitmap(webBmp, null, webRect, null)
@@ -522,25 +582,382 @@ jobs:
 
                   for ((i, b) in btns.withIndex()) {
                       btnP.color = if (i == hover) {
-                          if (pinching) Color.argb(230, 60, 200, 100) else Color.argb(220, 70, 120, 255)
-                      } else Color.argb(170, 30, 30, 40)
+                          if (pinching) Color.argb(235, 60, 200, 100) else Color.argb(225, 70, 120, 255)
+                      } else Color.argb(185, 30, 30, 44)
                       c.drawRoundRect(b.r, 24f, 24f, btnP)
                       textP.textSize = b.r.height() * 0.42f
                       c.drawText(b.label, b.r.centerX(), b.r.centerY() + textP.textSize * 0.35f, textP)
                   }
 
-                  for (hand in hands) {
-                      if (hand.size < 21) continue
-                      val pts = hand.map { PointF(g[4] + it.first * g[2], g[5] + it.second * g[3]) }
-                      for ((a, b) in bones) c.drawLine(pts[a].x, pts[a].y, pts[b].x, pts[b].y, boneP)
-                      for (p in pts) c.drawCircle(p.x, p.y, 6f, jointP)
-                  }
-                  textP.textSize = h * 0.03f
-                  c.drawText("кам $camFps | руки ${detMs}мс | экран $uiFps | веб ${webMs}мс", hw / 2f, 0.985f * h, textP)
+                  drawGloves(c, g)
+
+                  textP.textSize = h * 0.028f
+                  c.drawText(
+                      "камера $camFps | gl $glFps | оверлей $uiFps | руки ${detMs}мс | веб ${webMs}мс",
+                      hw / 2f, 0.985f * h, textP
+                  )
                   pointer?.let {
                       cursorP.color = if (pinching) Color.GREEN else Color.WHITE
                       c.drawCircle(it.x, it.y, if (pinching) 14f else 24f, cursorP)
                   }
+              }
+
+              private fun buildPalm(pts: List<PointF>) {
+                  palmPath.reset()
+                  palmPath.moveTo(pts[palmIdx[0]].x, pts[palmIdx[0]].y)
+                  for (k in 1 until palmIdx.size) palmPath.lineTo(pts[palmIdx[k]].x, pts[palmIdx[k]].y)
+                  palmPath.close()
+              }
+
+              /** Светящийся контур вокруг руки: сначала рисуем «свечение», потом вырезаем середину, чтобы была видна настоящая рука. */
+              private fun drawGloves(c: Canvas, g: FloatArray) {
+                  val all = ArrayList<List<PointF>>()
+                  for (hand in hands) {
+                      if (hand.size < 21) continue
+                      all.add(hand.map { PointF(g[4] + it.first * g[2], g[5] + it.second * g[3]) })
+                  }
+                  if (all.isEmpty()) return
+
+                  for (pts in all) {
+                      val u = hypot(pts[0].x - pts[9].x, pts[0].y - pts[9].y).coerceAtLeast(30f)
+                      val inner = u * 0.26f
+                      val ring = u * 0.05f
+                      buildPalm(pts)
+                      glowFillP.strokeWidth = ring * 2f
+                      c.drawPath(palmPath, glowFillP)
+                      glowLineP.strokeWidth = inner + ring * 2f
+                      for ((a, b) in bones) c.drawLine(pts[a].x, pts[a].y, pts[b].x, pts[b].y, glowLineP)
+                  }
+                  for (pts in all) {
+                      val u = hypot(pts[0].x - pts[9].x, pts[0].y - pts[9].y).coerceAtLeast(30f)
+                      val inner = u * 0.26f
+                      buildPalm(pts)
+                      c.drawPath(palmPath, holeFillP)
+                      holeLineP.strokeWidth = inner
+                      for ((a, b) in bones) c.drawLine(pts[a].x, pts[a].y, pts[b].x, pts[b].y, holeLineP)
+                  }
+                  for (pts in all) {
+                      val u = hypot(pts[0].x - pts[9].x, pts[0].y - pts[9].y).coerceAtLeast(30f)
+                      buildPalm(pts)
+                      c.drawPath(palmPath, tintFillP)
+                      tintLineP.strokeWidth = u * 0.26f
+                      for ((a, b) in bones) c.drawLine(pts[a].x, pts[a].y, pts[b].x, pts[b].y, tintLineP)
+                  }
+              }
+
+              fun gpuEnabled(): Boolean = useGpu
+          }
+          EOF_FILE
+          cat > app/src/main/java/com/example/handvr/VrView.kt <<'EOF_FILE'
+          package com.example.handvr
+
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.PorterDuff
+          import android.graphics.SurfaceTexture
+          import android.opengl.GLES11Ext
+          import android.opengl.GLES20
+          import android.opengl.GLSurfaceView
+          import android.os.SystemClock
+          import android.util.Log
+          import android.view.Choreographer
+          import android.view.Surface
+          import androidx.camera.core.SurfaceRequest
+          import androidx.core.content.ContextCompat
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import java.nio.FloatBuffer
+          import java.util.concurrent.atomic.AtomicBoolean
+          import javax.microedition.khronos.egl.EGLConfig
+          import javax.microedition.khronos.opengles.GL10
+          import kotlin.math.max
+
+          /**
+           * Весь вывод на экран через OpenGL:
+           *  - картинка камеры идёт сразу на видеокарту (без копирования на процессоре);
+           *  - меню/руки/игра рисуются в отдельную прозрачную «плёнку» (оверлей);
+           *  - шейдер накладывает оба слоя на оба глаза и делает бочкообразное искажение линз.
+           */
+          class VrView(context: Context, val scene: Scene) : GLSurfaceView(context), GLSurfaceView.Renderer {
+              private val lock = Any()
+              private var camSt: SurfaceTexture? = null
+              private var ovSt: SurfaceTexture? = null
+              private var camTex = 0
+              private var ovTex = 0
+              private val camAvail = AtomicBoolean(false)
+              private val ovAvail = AtomicBoolean(false)
+              private var camHas = false
+              private var ovHas = false
+              private val camMat = FloatArray(16)
+              private val ovMat = FloatArray(16)
+              private var pendingReq: SurfaceRequest? = null
+
+              /** Размер буфера камеры (как он лежит в датчике) и поворот до «прямого» вида. */
+              @Volatile var camW = 4
+              @Volatile var camH = 3
+              @Volatile var camRot = 0
+
+              @Volatile private var overlaySurface: Surface? = null
+              @Volatile private var eyeW = 0
+              @Volatile private var eyeH = 0
+              private var surfW = 0
+              private var surfH = 0
+
+              private var prog = 0
+              private var aPos = 0
+              private var uCam = 0
+              private var uOv = 0
+              private var uCamMat = 0
+              private var uOvMat = 0
+              private var uCamScale = 0
+              private var uRot180 = 0
+              private var uK1 = 0
+              private var uK2 = 0
+              private var uZoom = 0
+              private var uIpd = 0
+              private var uOvOn = 0
+
+              private val quad: FloatBuffer = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder())
+                  .asFloatBuffer().apply { put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)); position(0) }
+
+              private var running = false
+              private var lastDraw = 0L
+              private val frameCb = object : Choreographer.FrameCallback {
+                  override fun doFrame(frameTimeNanos: Long) {
+                      if (!running) return
+                      drawOverlay()
+                      Choreographer.getInstance().postFrameCallback(this)
+                  }
+              }
+
+              init {
+                  setEGLContextClientVersion(2)
+                  setRenderer(this)
+                  renderMode = RENDERMODE_CONTINUOUSLY
+                  setZOrderOnTop(true) // иначе скрытый WebView будет просвечивать поверх
+              }
+
+              // ---------- Камера ----------
+              fun onSurfaceRequest(req: SurfaceRequest) {
+                  synchronized(lock) { pendingReq = req }
+                  tryProvide()
+              }
+
+              private fun tryProvide() {
+                  synchronized(lock) {
+                      val st = camSt
+                      val req = pendingReq
+                      if (st == null || req == null) return
+                      pendingReq = null
+                      camW = req.resolution.width
+                      camH = req.resolution.height
+                      st.setDefaultBufferSize(camW, camH)
+                      val surface = Surface(st)
+                      req.provideSurface(surface, ContextCompat.getMainExecutor(context)) { surface.release() }
+                  }
+              }
+
+              /** Геометрия «картинка камеры закрывает весь глаз»: [ширина глаза, высота, ширина кадра, высота кадра, сдвиг x, сдвиг y]. */
+              fun cover(eW: Float, eH: Float): FloatArray {
+                  val rot = camRot
+                  val uw = (if (rot % 180 == 0) camW else camH).toFloat()
+                  val uh = (if (rot % 180 == 0) camH else camW).toFloat()
+                  val s = max(eW / uw, eH / uh)
+                  val dw = uw * s
+                  val dh = uh * s
+                  return floatArrayOf(eW, eH, dw, dh, (eW - dw) / 2f, (eH - dh) / 2f)
+              }
+
+              // ---------- Оверлей (рисуется на главном потоке) ----------
+              fun startLoop() {
+                  if (running) return
+                  running = true
+                  Choreographer.getInstance().postFrameCallback(frameCb)
+              }
+
+              fun stopLoop() { running = false }
+
+              private fun drawOverlay() {
+                  val s = overlaySurface ?: return
+                  if (eyeW <= 0 || !s.isValid) return
+                  val now = SystemClock.uptimeMillis()
+                  if (now - lastDraw < 14) return // не чаще ~60 раз в секунду
+                  lastDraw = now
+                  try {
+                      val c = s.lockHardwareCanvas()
+                      try {
+                          c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                          scene.frame(c, cover(c.width.toFloat(), c.height.toFloat()), now)
+                      } finally {
+                          s.unlockCanvasAndPost(c)
+                      }
+                  } catch (e: Exception) {
+                      Log.e("HandVR", "overlay draw failed", e)
+                  }
+              }
+
+              // ---------- OpenGL ----------
+              override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+                  prog = buildProgram(VERT, FRAG)
+                  aPos = GLES20.glGetAttribLocation(prog, "aPos")
+                  uCam = GLES20.glGetUniformLocation(prog, "uCam")
+                  uOv = GLES20.glGetUniformLocation(prog, "uOv")
+                  uCamMat = GLES20.glGetUniformLocation(prog, "uCamMat")
+                  uOvMat = GLES20.glGetUniformLocation(prog, "uOvMat")
+                  uCamScale = GLES20.glGetUniformLocation(prog, "uCamScale")
+                  uRot180 = GLES20.glGetUniformLocation(prog, "uRot180")
+                  uK1 = GLES20.glGetUniformLocation(prog, "uK1")
+                  uK2 = GLES20.glGetUniformLocation(prog, "uK2")
+                  uZoom = GLES20.glGetUniformLocation(prog, "uZoom")
+                  uIpd = GLES20.glGetUniformLocation(prog, "uIpd")
+                  uOvOn = GLES20.glGetUniformLocation(prog, "uOvOn")
+
+                  val tex = IntArray(2)
+                  GLES20.glGenTextures(2, tex, 0)
+                  for (t in tex) {
+                      GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, t)
+                      GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                      GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                      GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                      GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                  }
+                  camTex = tex[0]
+                  ovTex = tex[1]
+                  synchronized(lock) {
+                      camSt?.release()
+                      ovSt?.release()
+                      overlaySurface?.release()
+                      camSt = SurfaceTexture(camTex).also { it.setOnFrameAvailableListener { camAvail.set(true) } }
+                      val o = SurfaceTexture(ovTex)
+                      o.setOnFrameAvailableListener { ovAvail.set(true) }
+                      ovSt = o
+                      if (eyeW > 0) o.setDefaultBufferSize(eyeW, eyeH)
+                      overlaySurface = Surface(o)
+                  }
+                  camHas = false
+                  ovHas = false
+                  tryProvide()
+              }
+
+              override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
+                  surfW = w
+                  surfH = h
+                  synchronized(lock) { ovSt?.setDefaultBufferSize(w / 2, h) }
+                  eyeH = h
+                  eyeW = w / 2
+              }
+
+              override fun onDrawFrame(gl: GL10?) {
+                  GLES20.glClearColor(0f, 0f, 0f, 1f)
+                  GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                  scene.glCount++
+                  val cst = camSt
+                  val ost = ovSt
+                  if (cst == null || ost == null || surfW == 0) return
+                  if (camAvail.getAndSet(false)) {
+                      cst.updateTexImage(); cst.getTransformMatrix(camMat); camHas = true; scene.camCount++
+                  }
+                  if (ovAvail.getAndSet(false)) {
+                      ost.updateTexImage(); ost.getTransformMatrix(ovMat); ovHas = true
+                  }
+                  if (!camHas) return
+
+                  GLES20.glUseProgram(prog)
+                  GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                  GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, camTex)
+                  GLES20.glUniform1i(uCam, 0)
+                  GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+                  GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, ovTex)
+                  GLES20.glUniform1i(uOv, 1)
+                  GLES20.glUniformMatrix4fv(uCamMat, 1, false, camMat, 0)
+                  GLES20.glUniformMatrix4fv(uOvMat, 1, false, ovMat, 0)
+
+                  val eW = surfW / 2f
+                  val eH = surfH.toFloat()
+                  val g = cover(eW, eH)
+                  GLES20.glUniform2f(uCamScale, eW / g[2], eH / g[3])
+                  GLES20.glUniform1f(uRot180, if (camRot % 360 == 180) 1f else 0f)
+                  GLES20.glUniform1f(uK1, scene.k1)
+                  GLES20.glUniform1f(uK2, 0.05f)
+                  GLES20.glUniform1f(uZoom, scene.zoom)
+                  GLES20.glUniform1f(uOvOn, if (ovHas) 1f else 0f)
+                  val ipdNdc = scene.ipd / (eW / 2f)
+
+                  GLES20.glEnableVertexAttribArray(aPos)
+                  GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 0, quad)
+                  for (eye in 0..1) {
+                      GLES20.glViewport(eye * (surfW / 2), 0, surfW / 2, surfH)
+                      GLES20.glUniform1f(uIpd, if (eye == 0) ipdNdc else -ipdNdc)
+                      GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                  }
+              }
+
+              private fun buildProgram(vs: String, fs: String): Int {
+                  fun compile(type: Int, src: String): Int {
+                      val s = GLES20.glCreateShader(type)
+                      GLES20.glShaderSource(s, src)
+                      GLES20.glCompileShader(s)
+                      val ok = IntArray(1)
+                      GLES20.glGetShaderiv(s, GLES20.GL_COMPILE_STATUS, ok, 0)
+                      if (ok[0] == 0) throw RuntimeException("shader: " + GLES20.glGetShaderInfoLog(s))
+                      return s
+                  }
+                  val p = GLES20.glCreateProgram()
+                  GLES20.glAttachShader(p, compile(GLES20.GL_VERTEX_SHADER, vs))
+                  GLES20.glAttachShader(p, compile(GLES20.GL_FRAGMENT_SHADER, fs))
+                  GLES20.glLinkProgram(p)
+                  val ok = IntArray(1)
+                  GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, ok, 0)
+                  if (ok[0] == 0) throw RuntimeException("link: " + GLES20.glGetProgramInfoLog(p))
+                  return p
+              }
+
+              companion object {
+                  private const val VERT = """
+          attribute vec2 aPos;
+          varying vec2 vPos;
+          void main() {
+              vPos = aPos;
+              gl_Position = vec4(aPos, 0.0, 1.0);
+          }
+          """
+                  // p — точка на экране глаза (-1..1). Бочкообразное искажение: берём картинку из точки,
+                  // более далёкой от центра, поэтому края «сжимаются», а углы скругляются.
+                  private const val FRAG = """
+          #extension GL_OES_EGL_image_external : require
+          #ifdef GL_FRAGMENT_PRECISION_HIGH
+          precision highp float;
+          #else
+          precision mediump float;
+          #endif
+          varying vec2 vPos;
+          uniform samplerExternalOES uCam;
+          uniform samplerExternalOES uOv;
+          uniform mat4 uCamMat;
+          uniform mat4 uOvMat;
+          uniform vec2 uCamScale;
+          uniform float uRot180;
+          uniform float uK1;
+          uniform float uK2;
+          uniform float uZoom;
+          uniform float uIpd;
+          uniform float uOvOn;
+          void main() {
+              vec2 p = vPos - vec2(uIpd, 0.0);
+              float r2 = dot(p, p);
+              vec2 s = p * (1.0 + uK1 * r2 + uK2 * r2 * r2) / uZoom;
+              if (abs(s.x) > 1.0 || abs(s.y) > 1.0) {
+                  gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+              } else {
+                  vec2 e = s * 0.5 + 0.5;
+                  vec2 cu = (e - 0.5) * uCamScale + 0.5;
+                  if (uRot180 > 0.5) cu = vec2(1.0) - cu;
+                  vec3 cam = texture2D(uCam, (uCamMat * vec4(cu, 0.0, 1.0)).xy).rgb;
+                  vec4 ov = texture2D(uOv, (uOvMat * vec4(e, 0.0, 1.0)).xy) * uOvOn;
+                  gl_FragColor = vec4(cam * (1.0 - ov.a) + ov.rgb, 1.0);
+              }
+          }
+          """
               }
           }
           EOF_FILE
